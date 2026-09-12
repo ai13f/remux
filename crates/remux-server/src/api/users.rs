@@ -368,27 +368,13 @@ pub async fn users_authenticatebyname(
     auth_header: auth::JellyfinAuthHeader,
     Json(data): Json<api::AuthenticateUserByName>,
 ) -> Result<impl IntoResponse> {
-    let username = data
-        .username
-        .as_deref()
-        .unwrap_or("");
-    // As in Jellyfin, this sign-in logs out the device's sessions that
-    // existed when it started, and sign-ins that overlap it keep theirs.
-    let earlier_tokens = auth::Device::tokens_at_sign_in(
-        &state
-            .ctx
-            .db,
-        username,
-        auth_header
-            .device_id
-            .as_deref(),
-    )
-    .await?;
     let user = User::authenticate(
         &state
             .ctx
             .db,
-        username,
+        data.username
+            .as_deref()
+            .unwrap_or(""),
         data.pw
             .as_deref()
             .unwrap_or(""),
@@ -396,13 +382,13 @@ pub async fn users_authenticatebyname(
     .await?
     .context_unauthorized("not found")?;
     require_enabled(&user)?;
-    let device = auth::Device::new_from_header(auth_header, &user)?;
+    // A device that signs in again keeps its token (see `Device::save`).
+    let mut device = auth::Device::new_from_header(auth_header, &user)?;
     device
-        .save_sign_in(
+        .save(
             &state
                 .ctx
                 .db,
-            &earlier_tokens,
         )
         .await?;
 
@@ -440,7 +426,7 @@ pub async fn authenticate_with_quickconnect(
     .context_unauthorized("User not found")?;
     require_enabled(&user)?;
 
-    let device = auth::Device {
+    let mut device = auth::Device {
         id: auth_header
             .device_id
             .unwrap_or_else(|| get_uuid().to_string()),
@@ -2462,14 +2448,14 @@ mod e2e_tests {
             .assert_status(StatusCode::UNAUTHORIZED);
     }
 
-    /// Sequential sign-ins: each one replaces the device's earlier token, as
-    /// in Jellyfin and before.
+    /// Sequential sign-ins from one device keep the device's token, so a
+    /// token handed out earlier keeps working.
     #[tokio::test]
-    async fn sign_in_replaces_the_devices_earlier_token() {
+    async fn sign_in_keeps_the_devices_earlier_token() {
         let (server, _guard, a) = authenticated_server().await;
         let b = sign_in(&server, AUTH_HEADER).await;
-        assert_token_rejected(&server, &a).await;
-        assert_token_works(&server, &b).await;
+        assert_eq!(a, b);
+        assert_token_works(&server, &a).await;
     }
 
     async fn logout(server: &axum_test::TestServer, token: &str) {
@@ -2491,17 +2477,17 @@ mod e2e_tests {
     }
 
     /// Several sign-ins from one device at once (a client starting several
-    /// components, or retrying) each get their own row and a token that
-    /// works, as in Jellyfin, while the token from before them is revoked.
-    /// The next sign-in ends them all.
+    /// components, or retrying) all get the device's token, which keeps
+    /// working, and the device keeps one row. After a logout the next
+    /// sign-in gets a new token.
     #[tokio::test]
     async fn overlapping_sign_ins_all_keep_working_tokens() {
         let (server, guard, first) = authenticated_server().await;
         let tokens = parallel_sign_ins(&server, 5).await;
         for token in &tokens {
-            assert_token_works(&server, token).await;
+            assert_eq!(token, &first);
         }
-        assert_token_rejected(&server, &first).await;
+        assert_token_works(&server, &first).await;
         let rows: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE id = 'test-device'")
                 .fetch_one(
@@ -2511,26 +2497,13 @@ mod e2e_tests {
                 )
                 .await
                 .unwrap();
-        assert_eq!(rows, 5);
+        assert_eq!(rows, 1);
 
+        logout(&server, &first).await;
+        assert_token_rejected(&server, &first).await;
         let next = sign_in(&server, AUTH_HEADER).await;
-        for token in &tokens {
-            assert_token_rejected(&server, token).await;
-        }
+        assert_ne!(next, first);
         assert_token_works(&server, &next).await;
-    }
-
-    /// Logging out ends that sign-in only, as in Jellyfin: the device's
-    /// overlapping sign-ins keep working.
-    #[tokio::test]
-    async fn logout_ends_only_its_own_sign_in() {
-        let (server, _guard, _first) = authenticated_server().await;
-        let tokens = parallel_sign_ins(&server, 2).await;
-        logout(&server, &tokens[0]).await;
-        assert_token_rejected(&server, &tokens[0]).await;
-        assert_token_works(&server, &tokens[1]).await;
-        logout(&server, &tokens[1]).await;
-        assert_token_rejected(&server, &tokens[1]).await;
     }
 
     /// Revoking a device ends all of its sign-ins and leaves other devices
@@ -2816,11 +2789,8 @@ mod e2e_tests {
     }
 
     #[tokio::test]
-    async fn test_authenticate_valid_credentials() {
-        let (server, _ctx) = new_test_server()
-            .await
-            .unwrap();
-
+    async fn repeated_login_keeps_first_token_valid_until_logout() {
+        let (server, guard, first_token) = authenticated_server().await;
         let resp = server
             .post("/users/authenticatebyname")
             .add_header(
@@ -2832,12 +2802,119 @@ mod e2e_tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["AccessToken"]
-                .as_str()
-                .is_some_and(|t| !t.is_empty())
-        );
+        assert!(body["AccessToken"].as_str() == Some(first_token.as_str()));
         assert_eq!(body["User"]["Name"], "test");
+
+        // Token-only auth must still work, and must still record activity.
+        server
+            .get("/users/me")
+            .add_header("X-Emby-Token", HeaderValue::from_str(&first_token).unwrap())
+            .await
+            .assert_status_ok();
+        let device = auth::Device::get_by_access_token(
+            &guard
+                .0
+                .db,
+            &first_token,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            device
+                .last_activity_at
+                .is_some()
+        );
+
+        server
+            .post("/sessions/logout")
+            .add_header("X-Emby-Token", HeaderValue::from_str(&first_token).unwrap())
+            .await
+            .assert_status(StatusCode::NO_CONTENT);
+        server
+            .get("/users/me")
+            .add_header("X-Emby-Token", HeaderValue::from_str(&first_token).unwrap())
+            .expect_failure()
+            .await
+            .assert_status_unauthorized();
+
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_static(AUTH_HEADER),
+            )
+            .json(&json!({ "Username": "test", "Pw": "test" }))
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        let new_token = body["AccessToken"]
+            .as_str()
+            .unwrap();
+        assert!(new_token != first_token);
+        server
+            .get("/users/me")
+            .add_header("X-Emby-Token", HeaderValue::from_str(new_token).unwrap())
+            .await
+            .assert_status_ok();
+        server
+            .get("/users/me")
+            .add_header("X-Emby-Token", HeaderValue::from_str(&first_token).unwrap())
+            .expect_failure()
+            .await
+            .assert_status_unauthorized();
+    }
+
+    #[tokio::test]
+    async fn login_without_parseable_device_header_creates_fresh_devices() {
+        let (server, guard) = new_test_server()
+            .await
+            .unwrap();
+        let mut tokens = std::collections::HashSet::new();
+        let mut device_ids = std::collections::HashSet::new();
+        for header in [None, Some("not-a-mediabrowser-header")] {
+            for _ in 0..2 {
+                let mut request = server
+                    .post("/users/authenticatebyname")
+                    .json(&json!({ "Username": "test", "Pw": "test" }));
+                if let Some(header) = header {
+                    request = request.add_header(
+                        http::header::AUTHORIZATION,
+                        HeaderValue::from_static(header),
+                    );
+                }
+                let response = request.await;
+                response.assert_status_ok();
+                let body: serde_json::Value = response.json();
+                let token = body["AccessToken"]
+                    .as_str()
+                    .unwrap();
+                let device = auth::Device::get_by_access_token(
+                    &guard
+                        .0
+                        .db,
+                    token,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(device.name, "Unknown Device");
+                assert!(tokens.insert(token.to_string()));
+                assert!(device_ids.insert(device.id));
+            }
+        }
+        assert_eq!(
+            auth::Device::get_all(
+                &guard
+                    .0
+                    .db,
+                None
+            )
+            .await
+            .unwrap()
+            .len(),
+            4
+        );
     }
 
     #[tokio::test]
