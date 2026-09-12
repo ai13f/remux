@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{AppState, common::get_uuid, db};
 
-/// A device has a row per sign-in (see [`Device::save_sign_in`]). Device lists
+/// A device can have several rows in `devices`. Device lists
 /// read from this CTE, `device_rows`, which keeps each device's most recently
 /// active row, so a device shows up once.
 const DEVICE_ROWS: &str = r#"
@@ -90,111 +90,65 @@ impl Device {
         crate::jellyfin_client::from_device(self)
     }
 
-    /// Sign this device in with its access token: insert a row for it and
-    /// delete the device's other rows, so their tokens stop working.
-    pub async fn save(&self, db: &SqlitePool) -> Result<()> {
-        self.save_replacing(db, None)
-            .await
-    }
-
-    /// The tokens this user's device holds now. A sign-in reads them when it
-    /// starts and passes them to [`Self::save_sign_in`].
-    pub async fn tokens_at_sign_in(
-        db: &SqlitePool,
-        username: &str,
-        device_id: Option<&str>,
-    ) -> Result<Vec<String>> {
-        let Some(device_id) = device_id else {
-            return Ok(Vec::new());
-        };
-        let tokens = sqlx::query_scalar(
-            r#"
-            SELECT d.access_token
-            FROM devices d
-            JOIN users u ON u.id = d.user_id
-            WHERE u.username = ?1 AND d.id = ?2
-            "#,
-        )
-        .bind(username)
-        .bind(device_id)
-        .fetch_all(db)
-        .await?;
-        Ok(tokens)
-    }
-
-    /// Insert a row for this sign-in and delete the device's rows whose tokens
-    /// are in `earlier_tokens` (from [`Self::tokens_at_sign_in`]).
-    ///
-    /// As in Jellyfin, each sign-in has its own row and logs out only the rows
-    /// that existed when it started, so sign-ins from one device that overlap
-    /// (a client starting several components at once, or retrying) all keep a
-    /// working token. The device's next sign-in ends them all.
-    pub async fn save_sign_in(
-        &self,
-        db: &SqlitePool,
-        earlier_tokens: &[String],
-    ) -> Result<()> {
-        self.save_replacing(db, Some(earlier_tokens))
-            .await
-    }
-
-    /// Insert this row, carrying over the device's per-device state, then
-    /// delete the device's other rows: those in `replace`, or all of them.
-    async fn save_replacing(
-        &self,
-        db: &SqlitePool,
-        replace: Option<&[String]>,
-    ) -> Result<()> {
-        let replace = replace
-            .map(serde_json::to_string)
-            .transpose()?;
+    /// Sign this device in. A device that already has a row keeps its token:
+    /// the row's name, client and version are updated and `self.access_token`
+    /// becomes the persisted token, so a repeated or overlapping sign-in never
+    /// revokes a token handed out before. Logout deletes the row, so the next
+    /// sign-in inserts a row with this device's new token.
+    pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         let mut tx = db
             .begin()
             .await?;
-        sqlx::query(
+        // The UPDATE takes the write lock first, so overlapping first sign-ins
+        // see each other's row and share its token.
+        let existing = sqlx::query_scalar(
             r#"
-            INSERT INTO devices
-                (user_id, access_token, id, name, app_name, app_version, created_at,
-                 capabilities, device_profile, is_4k_capable, remote_ip)
-            SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(prev.created_at, ?7),
-                prev.capabilities, prev.device_profile, prev.is_4k_capable,
-                prev.remote_ip
-            FROM (SELECT 1)
-            LEFT JOIN (
-                SELECT * FROM devices
-                WHERE user_id = ?1 AND id = ?3
+            UPDATE devices SET
+                name        = ?3,
+                app_name    = ?4,
+                app_version = ?5
+            WHERE rowid = (
+                SELECT rowid FROM devices
+                WHERE user_id = ?1 AND id = ?2
                 ORDER BY last_activity_at DESC, rowid DESC
                 LIMIT 1
-            ) prev
-            WHERE true
-            ON CONFLICT(access_token) DO UPDATE SET
-                name        = excluded.name,
-                app_name    = excluded.app_name,
-                app_version = excluded.app_version
+            )
+            RETURNING access_token
             "#,
         )
         .bind(self.user_id)
-        .bind(&self.access_token)
         .bind(&self.id)
         .bind(&self.name)
         .bind(&self.app_name)
         .bind(&self.app_version)
-        .bind(Utc::now())
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        sqlx::query(
-            r#"
-            DELETE FROM devices
-            WHERE user_id = ?1 AND id = ?2 AND access_token != ?3
-                AND (?4 IS NULL OR access_token IN (SELECT value FROM json_each(?4)))
-            "#,
-        )
-        .bind(self.user_id)
-        .bind(&self.id)
-        .bind(&self.access_token)
-        .bind(replace)
-        .execute(&mut *tx)
-        .await?;
+        match existing {
+            Some(token) => self.access_token = token,
+            None => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO devices
+                        (user_id, access_token, id, name, app_name, app_version, created_at)
+                    VALUES
+                        (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(access_token) DO UPDATE SET
+                        name        = excluded.name,
+                        app_name    = excluded.app_name,
+                        app_version = excluded.app_version
+                    "#,
+                )
+                .bind(self.user_id)
+                .bind(&self.access_token)
+                .bind(&self.id)
+                .bind(&self.name)
+                .bind(&self.app_name)
+                .bind(&self.app_version)
+                .bind(Utc::now())
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
         tx.commit()
             .await?;
 
@@ -1215,49 +1169,37 @@ mod tests {
         assert!(!request(&db, &header("1.0"), None).await);
     }
 
-    /// As in Jellyfin, a sign-in deletes the device's rows that existed when
-    /// it started, not those of sign-ins that overlap it.
+    /// Repeated sign-ins from one device keep the device's token, so a token
+    /// handed out earlier keeps working and the device keeps one row.
     #[tokio::test]
-    async fn overlapping_sign_ins_keep_each_others_rows() {
+    async fn repeated_sign_ins_keep_the_devices_token() {
         let db = test_db().await;
         let user_id = Uuid::new_v4();
         sign_in_device(user_id, "old")
             .save(&db)
             .await
             .unwrap();
-        // A and B start together, so both see only "old".
-        let earlier = vec!["old".to_string()];
-        sign_in_device(user_id, "a")
-            .save_sign_in(&db, &earlier)
+        let mut a = sign_in_device(user_id, "a");
+        a.save(&db)
             .await
             .unwrap();
-        sign_in_device(user_id, "b")
-            .save_sign_in(&db, &earlier)
+        let mut b = sign_in_device(user_id, "b");
+        b.save(&db)
             .await
             .unwrap();
-        assert!(!token_works(&db, "old").await);
-        assert!(token_works(&db, "a").await);
-        assert!(token_works(&db, "b").await);
-        assert_eq!(
-            Device::get_by_user_id(&db, &user_id)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // C starts after both and ends them.
-        sign_in_device(user_id, "c")
-            .save(&db)
-            .await
-            .unwrap();
+        assert_eq!(a.access_token.expose(), "old");
+        assert_eq!(b.access_token.expose(), "old");
+        assert!(token_works(&db, "old").await);
         assert!(!token_works(&db, "a").await);
         assert!(!token_works(&db, "b").await);
-        assert!(token_works(&db, "c").await);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
-    /// Per-device state is kept across sign-ins and set on all of the
-    /// device's rows.
+    /// Per-device state is kept across sign-ins.
     #[tokio::test]
     async fn per_device_state_survives_a_new_sign_in() {
         let db = test_db().await;
@@ -1274,31 +1216,218 @@ mod tests {
         )
         .await
         .unwrap();
-        sign_in_device(user_id, "b")
-            .save_sign_in(&db, &[])
+        let mut b = sign_in_device(user_id, "b");
+        b.save(&db)
             .await
             .unwrap();
-        let b = Device::get_by_access_token(&db, "b")
+        let b = Device::get_by_access_token(&db, b.access_token.expose())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(b.is_4k_capable, Some(false));
+    }
 
-        Device::set_4k_support(
+    fn login_device(id: &str, user_id: Uuid) -> Device {
+        Device::new_from_header(
+            JellyfinAuthHeader {
+                device_id: Some(id.to_string()),
+                ..Default::default()
+            },
+            &db::User {
+                id: user_id,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeated_device_login_preserves_token_and_creation_time() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        let mut first = login_device("same-device", user_id);
+        first
+            .save(&db)
+            .await
+            .unwrap();
+        let original = Device::get_by_access_token(
             &db,
-            user_id,
-            "dev",
-            crate::api::FourKSupport::Supported,
+            first
+                .access_token
+                .expose(),
         )
         .await
+        .unwrap()
         .unwrap();
-        for token in ["a", "b"] {
-            let device = Device::get_by_access_token(&db, token)
+
+        let mut second = login_device("same-device", user_id);
+        second.name = "Renamed device".to_string();
+        second.app_name = "Updated client".to_string();
+        second.app_version = "2.0".to_string();
+        second
+            .save(&db)
+            .await
+            .unwrap();
+
+        assert!(
+            first
+                .access_token
+                .expose()
+                == second
+                    .access_token
+                    .expose()
+        );
+        let stored = Device::get_by_access_token(
+            &db,
+            first
+                .access_token
+                .expose(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.name, "Renamed device");
+        assert_eq!(stored.app_name, "Updated client");
+        assert_eq!(stored.app_version, "2.0");
+        assert_eq!(stored.created_at, original.created_at);
+        assert_eq!(
+            Device::get_all(&db, None)
                 .await
                 .unwrap()
-                .unwrap();
-            assert_eq!(device.is_4k_capable, Some(true));
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn same_device_id_keeps_users_tokens_separate() {
+        let db = test_db().await;
+        let mut first = login_device("shared-device", Uuid::new_v4());
+        let mut second = login_device("shared-device", Uuid::new_v4());
+        first
+            .save(&db)
+            .await
+            .unwrap();
+        second
+            .save(&db)
+            .await
+            .unwrap();
+
+        assert!(
+            first
+                .access_token
+                .expose()
+                != second
+                    .access_token
+                    .expose()
+        );
+        assert_eq!(
+            Device::get_all(&db, None)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        for device in [&first, &second] {
+            let stored = Device::get_by_access_token(
+                &db,
+                device
+                    .access_token
+                    .expose(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(stored.user_id, device.user_id);
         }
+    }
+
+    #[tokio::test]
+    async fn device_login_after_logout_issues_new_token() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        let mut first = login_device("same-device", user_id);
+        first
+            .save(&db)
+            .await
+            .unwrap();
+        assert!(
+            Device::delete_by_access_token(
+                &db,
+                first
+                    .access_token
+                    .expose()
+            )
+            .await
+            .unwrap()
+        );
+
+        let mut second = login_device("same-device", user_id);
+        second
+            .save(&db)
+            .await
+            .unwrap();
+        assert!(
+            first
+                .access_token
+                .expose()
+                != second
+                    .access_token
+                    .expose()
+        );
+        assert!(
+            !token_works(
+                &db,
+                first
+                    .access_token
+                    .expose()
+            )
+            .await
+        );
+        assert!(
+            token_works(
+                &db,
+                second
+                    .access_token
+                    .expose()
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_first_device_logins_return_persisted_token() {
+        let db = test_db().await;
+        let user_id = Uuid::new_v4();
+        let mut first = login_device("new-device", user_id);
+        let mut second = login_device("new-device", user_id);
+        let (a, b) = tokio::join!(first.save(&db), second.save(&db));
+        a.unwrap();
+        b.unwrap();
+
+        assert!(
+            first
+                .access_token
+                .expose()
+                == second
+                    .access_token
+                    .expose()
+        );
+        let stored = Device::get_by_access_token(
+            &db,
+            first
+                .access_token
+                .expose(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored.user_id, user_id);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     /// An API key authenticates without a row in `devices`, so its session gets
