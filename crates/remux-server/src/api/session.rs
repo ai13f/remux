@@ -158,6 +158,22 @@ pub async fn sessions_capabilities_by_id(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Search and catalog results carry transient ids; record history on the
+/// persisted item. Best effort: a report must never fail on resolution.
+async fn canonical_playback_item(state: &AppState, data: &mut api::PlaybackInfo) {
+    if data
+        .item_id
+        .is_nil()
+    {
+        return;
+    }
+    if let Ok(Some(media)) =
+        MediaResolveService::resolve_item(data.item_id, &state.ctx).await
+    {
+        data.item_id = media.id;
+    }
+}
+
 #[post("/sessions/playing")]
 pub async fn report_playback_start(
     State(state): State<AppState>,
@@ -165,6 +181,7 @@ pub async fn report_playback_start(
     Json(mut data): Json<api::PlaybackInfo>,
 ) -> Result<impl IntoResponse> {
     report_source_id(&state, &mut data).await;
+    canonical_playback_item(&state, &mut data).await;
     if !data
         .item_id
         .is_nil()
@@ -340,6 +357,7 @@ pub async fn report_playback_progress(
     Json(mut data): Json<api::PlaybackInfo>,
 ) -> Result<impl IntoResponse> {
     report_source_id(&state, &mut data).await;
+    canonical_playback_item(&state, &mut data).await;
     if !data
         .item_id
         .is_nil()
@@ -494,6 +512,7 @@ pub async fn report_playback_stopped(
     Json(mut data): Json<api::PlaybackInfo>,
 ) -> Result<impl IntoResponse> {
     report_source_id(&state, &mut data).await;
+    canonical_playback_item(&state, &mut data).await;
     if !data
         .item_id
         .is_nil()
