@@ -2338,13 +2338,21 @@ fn has_supported_embedded_subtitle(
 /// transcode is needed. Removing the stream from `media_streams` here is
 /// what keeps them from ever considering it; this function doesn't (and
 /// shouldn't need to) touch their logic.
+///
+/// `keep` is a strict-language user's rescue subtitle
+/// (`language_gate::rescue_subtitle`): the source is only playable through
+/// that embedded track, so an external copy never replaces it.
 pub(crate) fn drop_unsupported_embedded_subtitles_with_external_match(
     source: &mut api::MediaSourceInfo,
     external_subtitles: &[crate::addons::SubtitleInfo],
     device_profile: Option<&api::DeviceProfile>,
+    keep: Option<i64>,
 ) {
-    let keep = |stream: &api::MediaStream| {
-        if stream.type_ != api::MediaStreamType::Subtitle || stream.is_external {
+    let keeps = |stream: &api::MediaStream| {
+        if stream.type_ != api::MediaStreamType::Subtitle
+            || stream.is_external
+            || keep == Some(stream.index)
+        {
             return true;
         }
         let Some(codec) = stream
@@ -2381,7 +2389,7 @@ pub(crate) fn drop_unsupported_embedded_subtitles_with_external_match(
     };
     // Hidden, not removed, so `Index` stays equal to the position.
     for stream in &mut source.media_streams {
-        if !keep(stream) {
+        if !keeps(stream) {
             crate::device_profile::hide_subtitle(stream);
         }
     }
@@ -3176,6 +3184,7 @@ mod tests {
             &mut source,
             &[external],
             Some(&no_embed_profile()),
+            None,
         );
         assert_eq!(
             source
@@ -3239,6 +3248,7 @@ mod tests {
             &mut source,
             &[external],
             Some(&no_embed_profile()),
+            None,
         );
         for (position, stream) in source
             .media_streams
@@ -3272,6 +3282,7 @@ mod tests {
             &mut source,
             &[external],
             Some(&no_embed_profile()),
+            None,
         );
         assert_eq!(
             source.media_streams[0].type_,
@@ -3304,6 +3315,7 @@ mod tests {
             &mut source,
             &[external],
             Some(&profile),
+            None,
         );
         assert_eq!(
             source.media_streams[0].type_,

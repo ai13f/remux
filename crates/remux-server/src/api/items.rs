@@ -2593,6 +2593,7 @@ async fn rank_item_sources(
             remembered_subtitle,
             remembered_languages,
             continuation: Default::default(),
+            strict_original: None,
         },
         include_groups,
     )
