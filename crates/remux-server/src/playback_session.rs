@@ -844,6 +844,13 @@ impl PlaybackSessionManager {
     /// `PlaySessionId`. Jellyfin persists that report regardless of session
     /// state, so dropping it would lose Continue Watching for those clients.
     ///
+    /// A stop that keeps a resume point or completes the item also dates it
+    /// (`last_played_at`). For clients that never report a start, the stop
+    /// is the only playback signal. Without a date, Continue Watching sorts
+    /// their items behind every dated one and Next Up drops series whose only
+    /// activity is in progress. An abandoned stop (under the resume
+    /// threshold) still writes no date.
+    ///
     /// Returns whether this stop crossed the watched threshold.
     pub async fn persist_stop(
         ctx: &crate::AppContext,
@@ -864,7 +871,7 @@ impl PlaybackSessionManager {
         let runtime = Self::played_length_seconds(&ctx.db, &media, release).await;
         let outro_start_ticks =
             Self::played_outro_start_ticks(ctx, &mut media, release).await;
-        db::UserMediaState::update_playback(
+        let played = db::UserMediaState::update_playback(
             &ctx.db,
             user,
             &media,
@@ -875,7 +882,18 @@ impl PlaybackSessionManager {
             runtime,
             outro_start_ticks,
         )
-        .await
+        .await?;
+        sqlx::query(
+            "UPDATE user_media_state SET last_played_at = ? \
+             WHERE user_id = ? AND media_id = ? AND (? OR playback_position > 0)",
+        )
+        .bind(Utc::now().naive_utc())
+        .bind(user.id)
+        .bind(media.id)
+        .bind(played)
+        .execute(&ctx.db)
+        .await?;
+        Ok(played)
     }
 
     /// Start ticks of the played release's outro segment, if known.
