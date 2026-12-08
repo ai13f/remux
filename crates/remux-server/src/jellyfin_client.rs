@@ -43,12 +43,27 @@ pub trait JellyfinClient: Send {
             })
             .unwrap_or(true)
     }
+
+    /// Whether `GET /Items?Filters=IsResumable` folds Next Up episodes into
+    /// the resumable feed. Used by clients that build Continue Watching from
+    /// `/Items?Filters=IsResumable` rather than `/Users/{id}/Items/Resume`.
+    fn include_next_up_in_resumable_items(&self) -> bool {
+        false
+    }
+
+    /// Whether resumable items with a non-zero playback position and missing
+    /// `PlayedPercentage` (zero/unknown runtime) get a small positive fallback
+    /// so the client does not treat `null` as 100% watched.
+    fn fallback_zero_runtime_played_percentage(&self) -> bool {
+        false
+    }
 }
 
 pub struct Plezy;
 pub struct Swiftfin;
 pub struct SenPlayer;
 pub struct Infuse;
+pub struct Uhf;
 pub struct GenericClient;
 
 impl JellyfinClient for Plezy {
@@ -123,6 +138,16 @@ impl JellyfinClient for Infuse {
     }
 }
 
+impl JellyfinClient for Uhf {
+    fn include_next_up_in_resumable_items(&self) -> bool {
+        true
+    }
+
+    fn fallback_zero_runtime_played_percentage(&self) -> bool {
+        true
+    }
+}
+
 impl JellyfinClient for GenericClient {}
 
 pub fn from_device(device: &Device) -> Box<dyn JellyfinClient> {
@@ -139,6 +164,7 @@ pub fn from_device(device: &Device) -> Box<dyn JellyfinClient> {
         {
             Box::new(Infuse)
         }
+        s if s.eq_ignore_ascii_case("uhf") => Box::new(Uhf),
         _ => Box::new(GenericClient),
     }
 }
@@ -279,5 +305,40 @@ mod tests {
             ..Default::default()
         };
         assert!(merge_device_profile_subtitles(&infuse, None).is_none());
+    }
+
+    #[test]
+    fn uhf_client_matches_case_insensitively_and_enables_resumable_patches() {
+        for name in ["UHF", "uhf", "Uhf"] {
+            let device = Device {
+                app_name: name.into(),
+                ..Default::default()
+            };
+            let client = from_device(&device);
+            assert!(
+                client.include_next_up_in_resumable_items(),
+                "{name} must enable Next Up merge on resumable /Items"
+            );
+            assert!(
+                client.fallback_zero_runtime_played_percentage(),
+                "{name} must enable zero-runtime PlayedPercentage fallback"
+            );
+        }
+
+        for name in ["Jellyfin Web", "Infuse", "Plezy", "Swiftfin", "Generic"] {
+            let device = Device {
+                app_name: name.into(),
+                ..Default::default()
+            };
+            let client = from_device(&device);
+            assert!(
+                !client.include_next_up_in_resumable_items(),
+                "{name} must not enable Next Up merge on resumable /Items"
+            );
+            assert!(
+                !client.fallback_zero_runtime_played_percentage(),
+                "{name} must not enable zero-runtime PlayedPercentage fallback"
+            );
+        }
     }
 }

@@ -1,5 +1,4 @@
 use crate::ids::UserId;
-use std::collections::HashMap;
 
 use anyhow::Context;
 use axum::{
@@ -32,7 +31,7 @@ use remux_sdks::remux::Username;
 use super::{
     items::{ItemsQueryResultBuilder, get_items, item, items, items_flat},
     mock_items,
-    shows::{livetv_view_item, next_up_candidates},
+    shows::livetv_view_item,
 };
 
 async fn active_metadata_languages(
@@ -1931,6 +1930,14 @@ async fn resume_items(
             .id,
     );
     q.filters = Some(vec![api::ItemFilter::IsResumable]);
+    q.recursive = true;
+    if q.parent_id
+        .is_some()
+        && q.include_item_types
+            .is_none()
+    {
+        q.include_item_types = Some(q.get_requested_item_types());
+    }
     let limit = *q
         .limit
         .get_or_insert(50);
@@ -1973,70 +1980,11 @@ async fn resume_items(
     let mut total = result.total_count;
     let mut items = result.items;
     if unified {
-        let represented = db::Media::resumable_series_ids(
-            &state
-                .ctx
-                .db,
-            session
-                .user
-                .id,
-        )
+        let (next_up, activity) = Box::pin(super::items::next_up_for_resumable_merge(
+            &state, &session, &q,
+        ))
         .await?;
-        let mut query = q.clone();
-        query.enable_resumable = Some(false);
-        let now = chrono::Utc::now();
-        let candidates = next_up_candidates(&state, &session, &query).await?;
-        let activity: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = candidates
-            .into_iter()
-            .filter(|(media, _)| {
-                media
-                    .released_at
-                    .is_some_and(|date| date.and_utc() <= now)
-                    && media
-                        .grandparent_id
-                        .is_some_and(|id| !represented.contains(&id))
-                    && q.ids
-                        .as_ref()
-                        .is_none_or(|ids| ids.contains(&media.id))
-            })
-            .map(|(media, date)| (media.id, date))
-            .collect();
-        if !activity.is_empty() {
-            // Reuse normal request scope, policy, user data and image handling.
-            query.ids = Some(
-                activity
-                    .keys()
-                    .copied()
-                    .collect(),
-            );
-            query.filters = None;
-            // DatePlayed queries start from playback history and omit untouched
-            // episodes. Ordering is applied after the merge, not during lookup.
-            query.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
-            query.sort_order = Some(vec![api::SortOrder::Ascending]);
-            query.include_item_types = Some(vec![api::MediaType::Episode]);
-            query.start_index = None;
-            query.limit = Some(activity.len() as u32);
-            query.strict_item_filters = true;
-            if let Some(term) = query
-                .search_term
-                .as_mut()
-            {
-                if !term.starts_with("local:") {
-                    *term = format!("local:{term}");
-                }
-            }
-            let next_up = get_items(state.clone(), session, query, false)
-                .await?
-                .with_permissions()
-                .with_client_patches()
-                .build(
-                    &state
-                        .ctx
-                        .db,
-                )
-                .await
-                .items;
+        if !next_up.is_empty() {
             if q.enable_total_record_count
                 .unwrap_or(true)
             {
@@ -2044,19 +1992,7 @@ async fn resume_items(
             }
             items.extend(next_up);
         }
-        items.sort_by_key(|item| {
-            std::cmp::Reverse((
-                activity
-                    .get(&item.id)
-                    .copied()
-                    .or_else(|| {
-                        item.user_data
-                            .as_ref()
-                            .and_then(|data| data.last_played_date)
-                    }),
-                item.id,
-            ))
-        });
+        super::items::sort_by_resumable_activity(&mut items, &activity);
         items = items
             .into_iter()
             .skip(start as usize)
@@ -2786,6 +2722,109 @@ mod e2e_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn unified_resume_under_smart_collection_includes_next_up() {
+        use crate::api::shows::test::{insert_series_with_episodes, insert_state};
+        use chrono::{Duration, Utc};
+
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+
+        let mut config = db::Settings::get_config_or_default(db).await;
+        config.enable_next_up_in_continue_watching = Some(true);
+        config.filter_by_digital_release_date = false;
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+
+        let mut shows_coll = db::Media {
+            title: "Shows".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Series),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        shows_coll
+            .save(db)
+            .await
+            .unwrap();
+
+        let (_series, mut eps) =
+            insert_series_with_episodes(db, "Smart Resume Show", &["S1E1", "S1E2"])
+                .await;
+        for ep in &mut eps {
+            ep.released_at = Some(now - Duration::days(30));
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+        insert_state(
+            db,
+            user.id,
+            eps[0].id,
+            1,
+            0,
+            Some(now - Duration::minutes(5)),
+            Some(now - Duration::minutes(5)),
+        )
+        .await;
+
+        let (_in_progress_series, mut in_progress_eps) =
+            insert_series_with_episodes(db, "Smart In Progress Show", &["S1E1"]).await;
+        in_progress_eps[0].released_at = Some(now - Duration::days(30));
+        in_progress_eps[0]
+            .save(db)
+            .await
+            .unwrap();
+        insert_state(db, user.id, in_progress_eps[0].id, 0, 600, None, Some(now)).await;
+
+        // Even without Recursive=true or IncludeItemTypes on /users/me/items/resume,
+        // both in-progress episodes and Next Up episodes must recurse into the Smart
+        // Shows collection.
+        let body: serde_json::Value = server
+            .get(&format!(
+                "/users/me/items/resume?ParentId={}",
+                shows_coll.id
+            ))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        let ids: Vec<&str> = body["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                i["Id"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                in_progress_eps[0]
+                    .id
+                    .simple()
+                    .to_string(),
+                eps[1]
+                    .id
+                    .simple()
+                    .to_string(),
+            ]
+        );
+        assert_eq!(body["TotalRecordCount"], 2);
     }
 
     #[tokio::test]
