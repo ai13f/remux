@@ -595,6 +595,7 @@ async fn shows_nextup_all(
             .collect(),
     );
     query.include_item_types = Some(vec![api::MediaType::Episode]);
+    query.recursive = true;
     query.strict_item_filters = true;
     query.start_index = None;
     query.limit = Some(order.len() as u32);
@@ -3056,5 +3057,187 @@ pub(crate) mod test {
             Some("S01E01"),
             "NextUp should skip S00E02 special and recommend S01E01"
         );
+    }
+
+    #[tokio::test]
+    async fn shows_nextup_under_smart_collection_returns_matching_episodes() {
+        use crate::integration_test::{auth_header_with_token, authenticated_server};
+        use chrono::{Duration, Utc};
+        use http::header::HeaderValue;
+        use remux_sdks::remux::{
+            CollectionFilter, FilterGroup, FilterMatchMode, FilterRule, SetOp,
+        };
+
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+
+        let mut config = db::Settings::get_config_or_default(db).await;
+        config.enable_next_up_in_continue_watching = Some(false);
+        config.filter_by_digital_release_date = false;
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+
+        let mut shows_coll = db::Media {
+            title: "Shows".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Series),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        shows_coll
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut drama_coll = db::Media {
+            title: "Drama Shows".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Series),
+            collection_smart_filter: Some(CollectionFilter {
+                match_mode: FilterMatchMode::All,
+                groups: vec![FilterGroup {
+                    match_mode: FilterMatchMode::All,
+                    rules: vec![FilterRule::Tag {
+                        op: SetOp::In,
+                        values: vec!["drama".into()],
+                    }],
+                }],
+            }),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        drama_coll
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut movies_coll = db::Media {
+            title: "Movies".into(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Smart),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        movies_coll
+            .save(db)
+            .await
+            .unwrap();
+
+        let (series_a, mut eps_a) =
+            insert_series_with_episodes(db, "Drama Alpha", &["A1", "A2"]).await;
+        let (_series_b, mut eps_b) =
+            insert_series_with_episodes(db, "Comedy Beta", &["B1", "B2"]).await;
+        for ep in eps_a
+            .iter_mut()
+            .chain(eps_b.iter_mut())
+        {
+            ep.released_at = Some(now - Duration::days(30));
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT OR IGNORE INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(series_a.id)
+            .bind("drama")
+            .execute(db)
+            .await
+            .unwrap();
+
+        insert_state(
+            db,
+            user.id,
+            eps_a[0].id,
+            1,
+            0,
+            Some(now - Duration::hours(1)),
+            Some(now - Duration::hours(1)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            eps_b[0].id,
+            1,
+            0,
+            Some(now - Duration::hours(2)),
+            Some(now - Duration::hours(2)),
+        )
+        .await;
+
+        let ids_for = |body: &serde_json::Value| -> Vec<String> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // Unfiltered Shows smart collection (without Recursive=true) returns both NextUp episodes.
+        let body: serde_json::Value = server
+            .get(&format!("/shows/nextup?ParentId={}", shows_coll.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_for(&body),
+            vec![
+                eps_a[1]
+                    .id
+                    .simple()
+                    .to_string(),
+                eps_b[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(body["TotalRecordCount"], 2);
+
+        // Tag-filtered Shows smart collection returns only matching series' NextUp episode.
+        let body: serde_json::Value = server
+            .get(&format!("/shows/nextup?ParentId={}", drama_coll.id))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_for(&body),
+            vec![
+                eps_a[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(body["TotalRecordCount"], 1);
+
+        // Movie smart collection returns no episodes.
+        let body: serde_json::Value = server
+            .get(&format!("/shows/nextup?ParentId={}", movies_coll.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .await
+            .json();
+        assert!(ids_for(&body).is_empty());
+        assert_eq!(body["TotalRecordCount"], 0);
     }
 }

@@ -1711,6 +1711,201 @@ pub async fn items_flat(
     Ok(Json(items.serialized_items()))
 }
 
+/// Non-zero `PlayedPercentage` assigned to Next Up episodes folded into
+/// resumable `/Items` feeds: strictly above 0 so clients do not drop the card,
+/// yet at or below 2% so clients start from 0:00 without a resume prompt.
+const NEXT_UP_RESUMABLE_PLAYED_PERCENTAGE: f32 = 0.001;
+
+/// Fallback `PlayedPercentage` for resumable items with a non-zero playback
+/// position whose runtime is 0/unknown (1.0 = 1%, under the 2% resume threshold).
+const ZERO_RUNTIME_RESUMABLE_PLAYED_PERCENTAGE: f32 = 1.0;
+
+/// Resolve Next Up episodes eligible to merge into a Continue Watching /
+/// resumable feed, excluding series that already have an in-progress episode.
+/// Returns the resolved episode DTOs alongside each episode's effective
+/// activity timestamp.
+pub(crate) async fn next_up_for_resumable_merge(
+    state: &AppState,
+    user: &db::User,
+    device: &auth::Device,
+    q: &api::GetItemsQuery,
+    // Items left out of the merge (ExcludeActiveSessions).
+    exclude: &[Uuid],
+) -> Result<(
+    Vec<api::BaseItemDto>,
+    HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+)> {
+    let represented = db::Media::resumable_series_ids(
+        &state
+            .ctx
+            .db,
+        user.id,
+    )
+    .await?;
+    let mut query = q.clone();
+    query.enable_resumable = Some(false);
+    let now = Utc::now();
+    let candidates = super::shows::next_up_candidates(state, user.id, &query).await?;
+    let activity: HashMap<Uuid, chrono::DateTime<chrono::Utc>> = candidates
+        .into_iter()
+        .filter(|(media, _)| {
+            !exclude.contains(&media.id)
+                && media
+                    .released_at
+                    .is_some_and(|date| date.and_utc() <= now)
+                && media
+                    .grandparent_id
+                    .is_some_and(|id| !represented.contains(&id))
+                && q.ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&media.id))
+        })
+        .map(|(media, date)| (media.id, date))
+        .collect();
+    if activity.is_empty() {
+        return Ok((Vec::new(), activity));
+    }
+
+    // Reuse normal request scope, policy, user data and image handling.
+    query.ids = Some(
+        activity
+            .keys()
+            .copied()
+            .collect(),
+    );
+    query.filters = query
+        .filters
+        .map(|filters| {
+            filters
+                .into_iter()
+                .filter(|f| *f != api::ItemFilter::IsResumable)
+                .collect::<Vec<_>>()
+        })
+        .filter(|filters| !filters.is_empty());
+    // DatePlayed queries start from playback history and omit untouched
+    // episodes. Ordering is applied after the merge, not during lookup.
+    query.sort_by = Some(vec![api::ItemSortBy::IndexNumber]);
+    query.sort_order = Some(vec![api::SortOrder::Ascending]);
+    query.include_item_types = Some(vec![api::MediaType::Episode]);
+    query.recursive = true;
+    query.start_index = None;
+    query.limit = Some(activity.len() as u32);
+    query.strict_item_filters = true;
+    if let Some(term) = query
+        .search_term
+        .as_mut()
+    {
+        if !term.starts_with("local:") {
+            *term = format!("local:{term}");
+        }
+    }
+    let next_up = Box::pin(get_items(state.clone(), user, device, query, false))
+        .await?
+        .with_permissions()
+        .with_client_patches()
+        .build(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .items;
+    Ok((next_up, activity))
+}
+
+pub(crate) fn sort_by_resumable_activity(
+    items: &mut [api::BaseItemDto],
+    activity: &HashMap<Uuid, chrono::DateTime<chrono::Utc>>,
+) {
+    items.sort_by_key(|item| {
+        std::cmp::Reverse((
+            activity
+                .get(&item.id)
+                .copied()
+                .or_else(|| {
+                    item.user_data
+                        .as_ref()
+                        .and_then(|data| data.last_played_date)
+                }),
+            item.id,
+        ))
+    });
+}
+
+async fn apply_resumable_client_patches(
+    state: &AppState,
+    user: &db::User,
+    device: &auth::Device,
+    q: &api::GetItemsQuery,
+    merge_next_up: bool,
+    fallback_zero_runtime: bool,
+    result: &mut ItemsQueryResult,
+) -> Result<()> {
+    if merge_next_up {
+        let (mut next_up, activity) =
+            next_up_for_resumable_merge(state, user, device, q, &[]).await?;
+        for item in &mut next_up {
+            let Some(&ts) = activity.get(&item.id) else {
+                continue;
+            };
+            let user_data = item
+                .user_data
+                .get_or_insert_with(|| api::UserItemDataDto {
+                    item_id: item.id,
+                    key: item
+                        .id
+                        .to_string(),
+                    ..Default::default()
+                });
+            user_data.played = false;
+            user_data.playback_position_ticks = 0;
+            user_data.last_played_date = Some(ts);
+            user_data.played_percentage = Some(NEXT_UP_RESUMABLE_PLAYED_PERCENTAGE);
+        }
+        if q.enable_total_record_count
+            .unwrap_or(true)
+        {
+            result.total_count += next_up.len() as i64;
+        }
+        result
+            .items
+            .extend(next_up);
+        sort_by_resumable_activity(&mut result.items, &activity);
+        let start = q
+            .start_index
+            .unwrap_or(0) as usize;
+        let iter = std::mem::take(&mut result.items)
+            .into_iter()
+            .skip(start);
+        result.items = match q.limit {
+            Some(limit) => iter
+                .take(limit as usize)
+                .collect(),
+            None => iter.collect(),
+        };
+    }
+
+    if fallback_zero_runtime {
+        for item in &mut result.items {
+            if let Some(user_data) = item
+                .user_data
+                .as_mut()
+            {
+                if user_data.playback_position_ticks > 0
+                    && user_data
+                        .played_percentage
+                        .is_none()
+                {
+                    user_data.played_percentage =
+                        Some(ZERO_RUNTIME_RESUMABLE_PLAYED_PERCENTAGE);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[get("/items")]
 pub async fn items(
     State(state): State<AppState>,
@@ -1745,7 +1940,53 @@ pub async fn items(
     }
 
     //trace!(?q);
-    let items = get_items(state.clone(), &user, &session.device, q.clone(), true)
+    let is_resumable_query = q
+        .ids
+        .is_none()
+        && q.filters
+            .as_deref()
+            .is_some_and(|filters| filters.contains(&api::ItemFilter::IsResumable));
+    let (wants_next_up_merge, fallback_zero_runtime) = if is_resumable_query {
+        let client = session
+            .device
+            .jellyfin_client();
+        (
+            client.include_next_up_in_resumable_items()
+                && q.get_requested_item_types()
+                    .contains(&api::MediaType::Episode),
+            client.fallback_zero_runtime_played_percentage(),
+        )
+    } else {
+        (false, false)
+    };
+    let merge_next_up = if wants_next_up_merge {
+        db::Settings::get_config_or_default(
+            &state
+                .ctx
+                .db,
+        )
+        .await
+        .enable_next_up_in_continue_watching
+        .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut query = q.clone();
+    if merge_next_up {
+        let start = q
+            .start_index
+            .unwrap_or(0);
+        query.start_index = None;
+        query.limit = q
+            .limit
+            .map(|limit| start.saturating_add(limit));
+        // The merged feed uses activity order, so the bounded prefix must too.
+        query.sort_by = Some(vec![api::ItemSortBy::DatePlayed]);
+        query.sort_order = Some(vec![api::SortOrder::Descending]);
+    }
+
+    let mut items = get_items(state.clone(), &user, &session.device, query, true)
         .await?
         .preload_playlist_runtimes(
             &state
@@ -1761,6 +2002,19 @@ pub async fn items(
                 .db,
         )
         .await;
+
+    if merge_next_up || fallback_zero_runtime {
+        Box::pin(apply_resumable_client_patches(
+            &state,
+            &user,
+            &session.device,
+            &q,
+            merge_next_up,
+            fallback_zero_runtime,
+            &mut items,
+        ))
+        .await?;
+    }
 
     Ok(Json(serde_json::json!({
         "Items": items.serialized_items(),
@@ -12776,6 +13030,481 @@ mod tests {
                 .json();
             assert!(!has_real_source(&fast), "{path}: {fast}");
         }
+    }
+
+    async fn sign_in_client(
+        server: &axum_test::TestServer,
+        client: &str,
+        device_id: &str,
+    ) -> HeaderValue {
+        let login_header = format!(
+            "MediaBrowser Client=\"{client}\", Device=\"Test\", DeviceId=\"{device_id}\", Version=\"2.11.0\""
+        );
+        let resp = server
+            .post("/users/authenticatebyname")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&login_header).unwrap(),
+            )
+            .json(&serde_json::json!({ "Username": "test", "Pw": "test" }))
+            .await;
+        resp.assert_status_ok();
+        let token = resp.json::<serde_json::Value>()["AccessToken"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        HeaderValue::from_str(&format!("{login_header}, Token=\"{token}\"")).unwrap()
+    }
+
+    #[tokio::test]
+    async fn uhf_resumable_episodes_include_next_up_under_smart_collection() {
+        use crate::api::shows::test::{insert_series_with_episodes, insert_state};
+        use chrono::Duration;
+
+        let (server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let uhf_auth = sign_in_client(&server, "UHF", "uhf-appletv-1").await;
+        let web_auth = sign_in_client(&server, "Jellyfin Web", "web-browser-1").await;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+
+        let mut config = db::Settings::get_config_or_default(db).await;
+        config.enable_next_up_in_continue_watching = Some(true);
+        config.filter_by_digital_release_date = false;
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+
+        let shows_coll =
+            insert_smart_collection(db, "Shows", db::CollectionMediaKind::Series).await;
+        let tagged_shows_coll = insert_smart_collection_with_filter(
+            db,
+            "Popular Shows",
+            db::CollectionMediaKind::Series,
+            Some(tag_filter("popular")),
+        )
+        .await;
+        let movies_coll =
+            insert_smart_collection(db, "Movies", db::CollectionMediaKind::Movie).await;
+
+        // Series A: finished E1, released unstarted E2 -> must surface as NextUp.
+        let (series_a, mut eps_a) =
+            insert_series_with_episodes(db, "NextUp Show", &["A1", "A2"]).await;
+        // Series B: finished E1, in-progress E2, unstarted E3 -> must NOT duplicate Series B.
+        let (_series_b, mut eps_b) =
+            insert_series_with_episodes(db, "InProgress Show", &["B1", "B2", "B3"])
+                .await;
+        // Series C: finished E1, unreleased future E2 -> must NOT surface as NextUp.
+        let (_series_c, mut eps_c) =
+            insert_series_with_episodes(db, "Future Show", &["C1", "C2"]).await;
+
+        for ep in eps_a
+            .iter_mut()
+            .chain(eps_b.iter_mut())
+            .chain(eps_c.iter_mut())
+        {
+            ep.released_at = Some(now - Duration::days(30));
+            ep.runtime = Some(1800);
+            ep.save(db)
+                .await
+                .unwrap();
+        }
+        // Give Series A an older premiere date than Series B to ensure SortBy=PremiereDate
+        // does not bury recent NextUp activity behind older watch history.
+        eps_a[1].released_at = Some(now - Duration::days(365));
+        eps_a[1]
+            .save(db)
+            .await
+            .unwrap();
+        eps_c[1].released_at = Some(now + Duration::days(10));
+        eps_c[1]
+            .save(db)
+            .await
+            .unwrap();
+
+        sqlx::query("INSERT OR IGNORE INTO media_tags (media_id, tag) VALUES (?, ?)")
+            .bind(series_a.id)
+            .bind("popular")
+            .execute(db)
+            .await
+            .unwrap();
+
+        let mut movie =
+            insert_media(db, "Resumable Film", db::MediaKind::Movie, "tt7770001").await;
+        movie.runtime = Some(5400);
+        movie.released_at = Some(now - Duration::days(30));
+        movie
+            .save(db)
+            .await
+            .unwrap();
+
+        // Activity order: Series A (-1h) > Series B (-2h).
+        insert_state(
+            db,
+            user.id,
+            eps_a[0].id,
+            1,
+            0,
+            Some(now - Duration::hours(1)),
+            Some(now - Duration::hours(1)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            eps_b[0].id,
+            1,
+            0,
+            Some(now - Duration::hours(4)),
+            Some(now - Duration::hours(4)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            eps_b[1].id,
+            0,
+            300,
+            None,
+            Some(now - Duration::hours(2)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            eps_c[0].id,
+            1,
+            0,
+            Some(now - Duration::minutes(10)),
+            Some(now - Duration::minutes(10)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            movie.id,
+            0,
+            600,
+            None,
+            Some(now - Duration::minutes(30)),
+        )
+        .await;
+
+        let query_url = format!(
+            "/items?Filters=IsResumable&IncludeItemTypes=Episode&ParentId={}&Recursive=true&SortBy=PremiereDate&SortOrder=Descending&Limit=200",
+            shows_coll.id
+        );
+        let ids_of = |body: &serde_json::Value| -> Vec<String> {
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| {
+                    i["Id"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // 1. UHF gets Series A NextUp (with UHF-safe UserData) + Series B resumable (no B3 dup), sorted by activity DESC.
+        let body: serde_json::Value = server
+            .get(&query_url)
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&body),
+            vec![
+                eps_a[1]
+                    .id
+                    .simple()
+                    .to_string(),
+                eps_b[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(body["TotalRecordCount"], 2);
+        let next_ud = &body["Items"][0]["UserData"];
+        assert_eq!(next_ud["Played"], false);
+        assert_eq!(next_ud["PlaybackPositionTicks"], 0);
+        assert!(
+            next_ud["LastPlayedDate"].is_string(),
+            "injected NextUp must carry LastPlayedDate: {next_ud}"
+        );
+        let pct = next_ud["PlayedPercentage"]
+            .as_f64()
+            .expect("injected NextUp must carry PlayedPercentage");
+        assert!(
+            (pct - 0.001).abs() < 1e-5,
+            "expected PlayedPercentage ~0.001, got {pct}"
+        );
+
+        // 2. Same route under /users/{id}/items and pagination (StartIndex=1&Limit=1).
+        let paged: serde_json::Value = server
+            .get(&format!(
+                "/users/{}/items?Filters=IsResumable&IncludeItemTypes=Episode&ParentId={}&Recursive=true&SortBy=PremiereDate&StartIndex=1&Limit=1",
+                user.id, shows_coll.id
+            ))
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&paged),
+            vec![
+                eps_b[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(paged["TotalRecordCount"], 2);
+
+        // 3. Tag-filtered Smart Collection scopes injected NextUp to matching series only.
+        let tagged: serde_json::Value = server
+            .get(&format!(
+                "/items?Filters=IsResumable&IncludeItemTypes=Episode&ParentId={}&Recursive=true&Limit=200",
+                tagged_shows_coll.id
+            ))
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&tagged),
+            vec![
+                eps_a[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(tagged["TotalRecordCount"], 1);
+
+        // 4. Non-UHF client (Jellyfin Web) does NOT get NextUp injected on /items?Filters=IsResumable.
+        let web_body: serde_json::Value = server
+            .get(&query_url)
+            .add_header(http::header::AUTHORIZATION, web_auth)
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&web_body),
+            vec![
+                eps_b[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(web_body["TotalRecordCount"], 1);
+
+        // 5. Movie queries and Movie Smart Collections yield 0 NextUp episodes.
+        let movie_type_body: serde_json::Value = server
+            .get(&format!(
+                "/items?Filters=IsResumable&IncludeItemTypes=Movie&ParentId={}&Recursive=true&Limit=200",
+                movies_coll.id
+            ))
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&movie_type_body),
+            vec![
+                movie
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(movie_type_body["TotalRecordCount"], 1);
+
+        let movie_coll_ep_body: serde_json::Value = server
+            .get(&format!(
+                "/items?Filters=IsResumable&IncludeItemTypes=Episode&ParentId={}&Recursive=true&Limit=200",
+                movies_coll.id
+            ))
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        assert!(ids_of(&movie_coll_ep_body).is_empty());
+        assert_eq!(movie_coll_ep_body["TotalRecordCount"], 0);
+
+        // 6. Disabling EnableNextUpInContinueWatching turns off UHF NextUp injection.
+        config.enable_next_up_in_continue_watching = Some(false);
+        db::Settings::set_config(db, &config)
+            .await
+            .unwrap();
+        let disabled_body: serde_json::Value = server
+            .get(&query_url)
+            .add_header(http::header::AUTHORIZATION, uhf_auth)
+            .await
+            .json();
+        assert_eq!(
+            ids_of(&disabled_body),
+            vec![
+                eps_b[1]
+                    .id
+                    .simple()
+                    .to_string()
+            ]
+        );
+        assert_eq!(disabled_body["TotalRecordCount"], 1);
+    }
+
+    #[tokio::test]
+    async fn uhf_resumable_zero_runtime_items_get_fallback_played_percentage() {
+        use crate::api::shows::test::{insert_series_with_episodes, insert_state};
+        use chrono::Duration;
+
+        let (server, guard, _token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let uhf_auth = sign_in_client(&server, "UHF", "uhf-appletv-2").await;
+        let web_auth = sign_in_client(&server, "Jellyfin Web", "web-browser-2").await;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        let now = Utc::now().naive_utc();
+
+        let mut zero_runtime_movie =
+            insert_media(db, "Ali G: Who Iz I?", db::MediaKind::Movie, "tt8880001")
+                .await;
+        zero_runtime_movie.runtime = Some(0);
+        zero_runtime_movie.released_at = Some(now - Duration::days(30));
+        zero_runtime_movie.digital_released_at = Some(now - Duration::days(30));
+        zero_runtime_movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut missing_runtime_movie =
+            insert_media(db, "Unknown Runtime", db::MediaKind::Movie, "tt8880003")
+                .await;
+        missing_runtime_movie.runtime = None;
+        missing_runtime_movie.released_at = Some(now - Duration::days(30));
+        missing_runtime_movie.digital_released_at = Some(now - Duration::days(30));
+        missing_runtime_movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let mut normal_movie =
+            insert_media(db, "Normal Runtime", db::MediaKind::Movie, "tt8880002").await;
+        normal_movie.runtime = Some(1000);
+        normal_movie.released_at = Some(now - Duration::days(30));
+        normal_movie.digital_released_at = Some(now - Duration::days(30));
+        normal_movie
+            .save(db)
+            .await
+            .unwrap();
+
+        let (_series, mut eps) =
+            insert_series_with_episodes(db, "Zero Runtime Show", &["E1"]).await;
+        eps[0].runtime = Some(0);
+        eps[0].released_at = Some(now - Duration::days(30));
+        eps[0]
+            .save(db)
+            .await
+            .unwrap();
+
+        insert_state(db, user.id, zero_runtime_movie.id, 0, 120, None, Some(now)).await;
+        insert_state(
+            db,
+            user.id,
+            missing_runtime_movie.id,
+            0,
+            120,
+            None,
+            Some(now - Duration::minutes(1)),
+        )
+        .await;
+        insert_state(
+            db,
+            user.id,
+            normal_movie.id,
+            0,
+            250,
+            None,
+            Some(now - Duration::minutes(5)),
+        )
+        .await;
+        insert_state(db, user.id, eps[0].id, 0, 60, None, Some(now)).await;
+
+        let find_pct = |body: &serde_json::Value, id: Uuid| -> Option<f64> {
+            let hex = id
+                .simple()
+                .to_string();
+            body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["Id"].as_str() == Some(hex.as_str()))
+                .unwrap()["UserData"]["PlayedPercentage"]
+                .as_f64()
+        };
+
+        // UHF: zero-runtime movie gets 1.0 fallback; normal movie keeps 25.0.
+        let uhf_movies: serde_json::Value = server
+            .get("/items?Filters=IsResumable&IncludeItemTypes=Movie&Recursive=true")
+            .add_header(http::header::AUTHORIZATION, uhf_auth.clone())
+            .await
+            .json();
+        let zero_pct = find_pct(&uhf_movies, zero_runtime_movie.id).expect(
+            "UHF must receive non-null PlayedPercentage for zero-runtime movie",
+        );
+        assert!((zero_pct - 1.0).abs() < 1e-5, "got {zero_pct}");
+        let missing_pct = find_pct(&uhf_movies, missing_runtime_movie.id).expect(
+            "UHF must receive non-null PlayedPercentage for missing-runtime movie",
+        );
+        assert!((missing_pct - 1.0).abs() < 1e-5, "got {missing_pct}");
+        let normal_pct = find_pct(&uhf_movies, normal_movie.id).unwrap();
+        assert!((normal_pct - 25.0).abs() < 1e-4, "got {normal_pct}");
+
+        // UHF: zero-runtime resumable episode also gets 1.0 fallback.
+        let uhf_eps: serde_json::Value = server
+            .get("/items?Filters=IsResumable&IncludeItemTypes=Episode&Recursive=true")
+            .add_header(http::header::AUTHORIZATION, uhf_auth)
+            .await
+            .json();
+        let ep_pct = find_pct(&uhf_eps, eps[0].id).expect(
+            "UHF must receive non-null PlayedPercentage for zero-runtime episode",
+        );
+        assert!((ep_pct - 1.0).abs() < 1e-5, "got {ep_pct}");
+
+        // Non-UHF: zero-runtime movie and episode keep null/omitted PlayedPercentage.
+        let web_movies: serde_json::Value = server
+            .get("/items?Filters=IsResumable&IncludeItemTypes=Movie&Recursive=true")
+            .add_header(http::header::AUTHORIZATION, web_auth.clone())
+            .await
+            .json();
+        assert!(
+            find_pct(&web_movies, zero_runtime_movie.id).is_none(),
+            "non-UHF must keep PlayedPercentage = None for zero-runtime movie"
+        );
+        assert!(
+            find_pct(&web_movies, missing_runtime_movie.id).is_none(),
+            "non-UHF must keep PlayedPercentage = None for missing-runtime movie"
+        );
+        assert!((find_pct(&web_movies, normal_movie.id).unwrap() - 25.0).abs() < 1e-4);
+
+        let web_eps: serde_json::Value = server
+            .get("/items?Filters=IsResumable&IncludeItemTypes=Episode&Recursive=true")
+            .add_header(http::header::AUTHORIZATION, web_auth)
+            .await
+            .json();
+        assert!(
+            find_pct(&web_eps, eps[0].id).is_none(),
+            "non-UHF must keep PlayedPercentage = None for zero-runtime episode"
+        );
     }
 
     /// `DELETE /Items?ids=` removes every listed item and tells connected
