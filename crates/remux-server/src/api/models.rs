@@ -308,11 +308,17 @@ pub fn db_state_to_dto(
         .runtime
         .filter(|&r| r > 0)
         .map(|r| (position as f32 / r as f32 * 100.0).clamp(0.0, 100.0));
+    let has_unplayed_episodes =
+        matches!(media.kind, db::MediaKind::Series | db::MediaKind::Season)
+            && media
+                .unplayed_item_count
+                .is_some_and(|n| n > 0);
     UserItemDataDto {
-        played: state.play_count > 0
-            || state
-                .played_at
-                .is_some(),
+        played: !has_unplayed_episodes
+            && (state.play_count > 0
+                || state
+                    .played_at
+                    .is_some()),
         last_played_date: state
             .last_played_at
             .or(state.played_at)
@@ -1531,5 +1537,62 @@ mod channel_tag_tests {
         let mut movie = channel(Some("News"), &[]);
         movie.kind = db::MediaKind::Movie;
         assert!(tags(movie).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod series_played_tests {
+    use super::*;
+
+    fn container(kind: db::MediaKind, unplayed_item_count: Option<i64>) -> db::Media {
+        db::Media {
+            id: uuid::Uuid::new_v4(),
+            kind,
+            title: "Dragon Ball Super: Beerus".into(),
+            unplayed_item_count,
+            ..Default::default()
+        }
+    }
+
+    fn stale_played_state(media_id: uuid::Uuid) -> db::UserMediaState {
+        let now = chrono::Utc::now().naive_utc();
+        db::UserMediaState {
+            media_id,
+            play_count: 1,
+            played_at: Some(now),
+            last_played_at: Some(now),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn series_and_season_with_unplayed_episodes_are_not_reported_played() {
+        for kind in [db::MediaKind::Series, db::MediaKind::Season] {
+            let with_unplayed = container(kind.clone(), Some(2));
+            assert!(
+                !db_state_to_dto(stale_played_state(with_unplayed.id), &with_unplayed)
+                    .played,
+                "{kind:?} with unplayed episodes must report Played = false"
+            );
+
+            let all_watched = container(kind.clone(), Some(0));
+            assert!(
+                db_state_to_dto(stale_played_state(all_watched.id), &all_watched)
+                    .played,
+                "{kind:?} with zero unplayed episodes must keep Played = true"
+            );
+
+            let uncounted = container(kind.clone(), None);
+            assert!(
+                db_state_to_dto(stale_played_state(uncounted.id), &uncounted).played,
+                "{kind:?} without loaded episode counts must keep Played = true"
+            );
+        }
+
+        let episode = container(db::MediaKind::Episode, Some(1));
+        assert!(
+            db_state_to_dto(stale_played_state(episode.id), &episode).played,
+            "Episode played state must not be suppressed by unplayed_item_count"
+        );
     }
 }
